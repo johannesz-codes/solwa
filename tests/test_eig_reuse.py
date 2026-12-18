@@ -42,7 +42,8 @@ def _sim(lams, width, device, reuse, prec="c128", layers=1, **kw):
     fill = _fill(width, device)
     for k in range(layers):
         eps_k = 2.25 + (eps - 2.25) * fill
-        sim.add_layer(thickness=120.0 + 30.0 * k, eps=eps_k, spectral_reuse=reuse)
+        reuse_k = "default" if reuse is True else reuse
+        sim.add_layer(thickness=120.0 + 30.0 * k, eps=eps_k, spectral_reuse=reuse_k)
     sim.solve_global_smatrix()
     return sim
 
@@ -96,7 +97,7 @@ def test_opt_in_per_layer_and_global_default(device):
         L=[L, L],
         device=device,
         dtype=torch.complex128,
-        spectral_reuse=True,
+        spectral_reuse="default",
     )
     sim.set_incident_angle(inc_ang=0.0, azi_ang=0.0)
     fill = _fill(300.0, device)
@@ -119,8 +120,9 @@ def test_large_steps_and_scalar_frequency(device):
 def test_fallback_raise(device):
     with pytest.raises(RuntimeError, match="refinement failed"):
         _sim(SMOOTH, 300.0, device, SpectralReuse(tol=0.0, fallback="raise"))
-    with pytest.raises(TypeError):
-        SpectralReuse.from_arg("yes")
+    for bad in (True, "yes"):
+        with pytest.raises(TypeError):
+            SpectralReuse.from_arg(bad)
 
 
 @pytest.mark.parametrize("prec", ["c128", "c64"])

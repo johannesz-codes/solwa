@@ -152,7 +152,7 @@ class rcwa:
             always at complex128 level: the matrix inversions and their
             backward pass still run in complex64, so very small gradients can
             remain inaccurate. Default is False.
-        spectral_reuse : bool or SpectralReuse, optional
+        spectral_reuse : False, "default" or SpectralReuse, optional
             Default of ``add_layer(spectral_reuse=...)`` for all layers.
             Default is False.
         """
@@ -341,12 +341,12 @@ class rcwa:
         mu : float or torch.Tensor, optional
             Relative permeability of the layer. Can be a scalar for homogeneous
             material or a tensor for inhomogeneous material. Default is 1.0.
-        spectral_reuse : bool or SpectralReuse, optional
+        spectral_reuse : False, "default" or SpectralReuse, optional
             Experimental. For a 1-D ``freq``, compute the eigendecomposition of
             this (patterned) layer in full only for the first wavelength and
             refine it along the batch with matrix products, which suits GPUs.
             Wavelengths should be ordered so that neighbours are close; one that
-            cannot be refined falls back to a full eigendecomposition. ``True``
+            cannot be refined falls back to a full eigendecomposition. ``"default"``
             uses the defaults of ``solwa.SpectralReuse``, an instance tunes them.
             Default None: the ``spectral_reuse`` given to ``rcwa``. The number of
             full eigendecompositions per layer is recorded in

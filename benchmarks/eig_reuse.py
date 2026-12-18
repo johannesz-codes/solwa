@@ -1,4 +1,4 @@
-"""Benchmark ``add_layer(spectral_reuse=True)`` against the regular eigendecomposition.
+"""Benchmark ``add_layer(spectral_reuse="default")`` against the regular eigendecomposition.
 
 Full solve of a batch of neighbouring wavelengths for air | a-Si:H 200 nm | pillar grating
 114.5 nm | Ag 200 nm | air at normal incidence (Li factorization, complex128).
@@ -52,7 +52,7 @@ def solve(lam, order, width, reuse):
         L=[PERIOD, PERIOD],
         dtype=CDT,
         device=DEV,
-        spectral_reuse=reuse,
+        spectral_reuse="default" if reuse else False,
     )
     sim.add_input_layer(eps=1.0)
     sim.add_output_layer(eps=1.0)

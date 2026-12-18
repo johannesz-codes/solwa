@@ -29,7 +29,7 @@ _DEFAULTS = {
 class SpectralReuse:
     """Settings for reusing eigendecompositions along the wavelength batch.
 
-    Pass an instance (or ``True`` for the defaults) as ``spectral_reuse`` to
+    Pass an instance (or ``"default"`` for the defaults) as ``spectral_reuse`` to
     ``rcwa.add_layer`` or ``rcwa``. Fields left at ``None`` are chosen from the
     precision of the eigendecomposition.
 
@@ -100,14 +100,16 @@ class SpectralReuse:
 
     @classmethod
     def from_arg(cls, arg):
-        """``False``/``None`` -> None, ``True`` -> defaults, an instance -> itself."""
+        """``False``/``None`` -> None, ``"default"`` -> defaults, an instance -> itself."""
         if arg is None or arg is False:
             return None
-        if arg is True:
+        if isinstance(arg, str) and arg == "default":
             return cls()
         if isinstance(arg, cls):
             return arg
-        raise TypeError("spectral_reuse must be a bool or a SpectralReuse instance.")
+        raise TypeError(
+            "spectral_reuse must be False, 'default' or a SpectralReuse instance."
+        )
 
 
 def _components(close):
