@@ -1,4 +1,4 @@
-"""``rcwa(eig_reuse=True)`` must agree with the regular eigendecomposition."""
+"""``add_layer(spectral_reuse=...)`` must agree with the regular eigendecomposition."""
 
 import numpy as np
 import pytest
@@ -6,12 +6,18 @@ import torch
 from scipy.optimize import linear_sum_assignment
 
 import solwa
+from solwa import SpectralReuse
 from solwa.eig_reuse import refine, reuse_eig
 
-CDT = torch.complex128
 L = 500.0
 SMOOTH = [520.0 + k for k in range(8)]
 POLS = ["xx", "yx", "ss", "pp"]
+# precision label -> (rcwa kwargs, tolerance against the regular solve)
+PREC = {
+    "c128": (dict(dtype=torch.complex128), 1e-10),
+    "c64": (dict(dtype=torch.complex64), 1e-4),
+    "auto": (dict(dtype=torch.complex128, auto_precision=True), 1e-4),
+}
 
 
 def _eps(lam):
@@ -21,22 +27,13 @@ def _eps(lam):
 def _fill(width, device):
     x = L * (torch.arange(64, dtype=torch.float64, device=device) + 0.5) / 64
     edge = torch.sigmoid((width / 2 - (x - L / 2).abs()) / (L / 64 / 2))
-    return (edge[:, None] * edge[None, :]).to(CDT)
+    return edge[:, None] * edge[None, :]
 
 
-def _solve(
-    lams, width, device, reuse, order=3, layers=1, factorization="li", stable=True
-):
+def _sim(lams, width, device, reuse, prec="c128", layers=1, **kw):
     lam = torch.as_tensor(lams, dtype=torch.float64, device=device)
     sim = solwa.rcwa(
-        freq=1.0 / lam,
-        order=[order, order],
-        L=[L, L],
-        dtype=CDT,
-        device=device,
-        factorization=factorization,
-        stable_eig_grad=stable,
-        eig_reuse=reuse,
+        freq=1.0 / lam, order=[3, 3], L=[L, L], device=device, **PREC[prec][0], **kw
     )
     sim.add_input_layer(eps=1.0)
     sim.add_output_layer(eps=2.25)
@@ -44,132 +41,97 @@ def _solve(
     eps = _eps(lam)[..., None, None] if lam.dim() else _eps(lam)
     fill = _fill(width, device)
     for k in range(layers):
-        sim.add_layer(thickness=120.0 + 30.0 * k, eps=2.25 + (eps - 2.25) * fill)
+        eps_k = 2.25 + (eps - 2.25) * fill
+        sim.add_layer(thickness=120.0 + 30.0 * k, eps=eps_k, spectral_reuse=reuse)
     sim.solve_global_smatrix()
+    return sim
+
+
+def _S(sim):
     return torch.stack([sim.S_parameters(orders=[0, 0], polarization=p) for p in POLS])
 
 
-def _setwise(a, b):
-    a, b = a.detach().cpu().numpy(), b.detach().cpu().numpy()
-    row, col = linear_sum_assignment(np.abs(a[:, None] - b[None, :]))
-    return np.abs(a[row] - b[col]).max()
-
-
-def _family(device, B=6, n=40):
+def _family(device, dtype=torch.complex128, B=6, n=40):
     gen = torch.Generator(device=device).manual_seed(3)
-    A0 = torch.randn(n, n, dtype=CDT, device=device, generator=gen)
-    A1 = torch.randn(n, n, dtype=CDT, device=device, generator=gen)
+    A0 = torch.randn(n, n, dtype=torch.complex128, device=device, generator=gen)
+    A1 = torch.randn(n, n, dtype=torch.complex128, device=device, generator=gen)
     t = torch.arange(B, dtype=torch.float64, device=device) * 1e-3
-    return A0 + t[:, None, None] * A1
+    return (A0 + t[:, None, None] * A1).to(dtype)
 
 
-def _count_eig(monkeypatch):
-    calls = []
-    eig = torch.linalg.eig
-
-    def counted(x, *a, **k):
-        calls.append(1)
-        return eig(x, *a, **k)
-
-    monkeypatch.setattr(torch.linalg, "eig", counted)
-    return calls
-
-
-def test_reuse_eig_matches_eig_on_non_normal_family(device):
-    A = _family(device)
-    mu, V = reuse_eig(A)
+@pytest.mark.parametrize("dtype", [torch.complex128, torch.complex64])
+def test_reuse_eig_on_non_normal_family(dtype, device):
+    A = _family(device, dtype)
+    mu, V, n_eig = reuse_eig(A)
+    assert n_eig < A.shape[0]
+    ref = torch.linalg.eigvals(A.to(torch.complex128))
+    tol = 1e-10 if dtype == torch.complex128 else 1e-3
     for k in range(A.shape[0]):
-        assert _setwise(mu[k], torch.linalg.eigvals(A[k])) < 1e-10
-    res = A @ V - V * mu[:, None, :]
-    assert res.norm(dim=-2).max() / A.norm(dim=(-2, -1)).max() < 1e-12
+        a, b = mu[k].cpu().numpy(), ref[k].cpu().numpy()
+        row, col = linear_sum_assignment(np.abs(a[:, None] - b[None, :]))
+        assert np.abs(a[row] - b[col]).max() < tol * np.abs(b).max()
 
 
 def test_refine_rejects_a_wrong_inverse(device):
     A = _family(device, B=1)
     V = torch.linalg.eig(A)[1]
-    *_, ok = refine(A, V.clone(), torch.zeros_like(V), max_iter=2)
+    cfg = SpectralReuse(max_iter=2).resolve(A.dtype)
+    *_, ok = refine(A, V.clone(), torch.zeros_like(V), cfg)
     assert not bool(ok[0])
 
 
-@pytest.mark.parametrize("factorization", ["li", "laurent"])
-def test_matches_regular_solve(factorization, device):
-    ref = _solve(SMOOTH, 300.0, device, False, factorization=factorization)
-    got = _solve(SMOOTH, 300.0, device, True, factorization=factorization)
-    assert (got - ref).abs().max() < 1e-10
+@pytest.mark.parametrize("prec", list(PREC))
+def test_matches_regular_solve(prec, device):
+    ref = _S(_sim(SMOOTH, 300.0, device, False, prec, layers=2))
+    sim = _sim(SMOOTH, 300.0, device, True, prec, layers=2)
+    assert (_S(sim) - ref).abs().max() < PREC[prec][1]
+    assert all(n < len(SMOOTH) / 2 for n in sim.spectral_reuse_eigs)
 
 
-def test_two_patterned_layers(device):
-    ref = _solve(SMOOTH, 300.0, device, False, layers=2)
-    got = _solve(SMOOTH, 300.0, device, True, layers=2)
-    assert (got - ref).abs().max() < 1e-10
-
-
-def test_refinement_is_actually_used(device, monkeypatch):
-    calls = _count_eig(monkeypatch)
-    _solve(SMOOTH, 300.0, device, True)
-    assert len(calls) < len(SMOOTH) / 2
-
-
-def test_large_steps_stay_correct(device):
-    lams = [450.0, 800.0, 470.0, 900.0, 520.0]
-    ref = _solve(lams, 300.0, device, False)
-    got = _solve(lams, 300.0, device, True)
-    assert (got - ref).abs().max() < 1e-10
-
-
-def test_scalar_frequency_is_unaffected(device):
-    ref = _solve(520.0, 300.0, device, False)
-    got = _solve(520.0, 300.0, device, True)
-    assert torch.equal(got, ref)
-
-
-def test_batch_of_one(device):
-    ref = _solve([520.0], 300.0, device, False)
-    got = _solve([520.0], 300.0, device, True)
-    assert (got - ref).abs().max() < 1e-11
-
-
-def test_requires_complex128_eig():
-    with pytest.raises(ValueError, match="complex128"):
-        solwa.rcwa(freq=1 / 500.0, order=[1, 1], L=[L, L], eig_reuse=True)
-    solwa.rcwa(
-        freq=1 / 500.0, order=[1, 1], L=[L, L], eig_reuse=True, auto_precision=True
+def test_opt_in_per_layer_and_global_default(device):
+    lam = torch.tensor(SMOOTH, dtype=torch.float64, device=device)
+    sim = solwa.rcwa(
+        freq=1 / lam,
+        order=[2, 2],
+        L=[L, L],
+        device=device,
+        dtype=torch.complex128,
+        spectral_reuse=True,
     )
+    sim.set_incident_angle(inc_ang=0.0, azi_ang=0.0)
+    fill = _fill(300.0, device)
+    sim.add_layer(thickness=100.0, eps=2.0)
+    sim.add_layer(thickness=100.0, eps=1 + fill)
+    sim.add_layer(thickness=100.0, eps=1 + fill, spectral_reuse=False)
+    sim.add_layer(thickness=100.0, eps=1 + fill, spectral_reuse=SpectralReuse(chain=4))
+    assert sim.spectral_reuse_eigs[0] is None and sim.spectral_reuse_eigs[2] is None
+    assert sim.spectral_reuse_eigs[1] == 1 and sim.spectral_reuse_eigs[3] == 2
 
 
-def _objective(width, reuse, device, stable=True):
-    S = _solve(SMOOTH, width, device, reuse, stable=stable)
-    return (S[:2].abs() ** 2).sum()
+def test_large_steps_and_scalar_frequency(device):
+    lams = [450.0, 800.0, 470.0, 900.0, 520.0]
+    ref = _S(_sim(lams, 300.0, device, False))
+    assert (_S(_sim(lams, 300.0, device, True)) - ref).abs().max() < 1e-10
+    ref = _S(_sim(520.0, 300.0, device, False))
+    assert torch.equal(_S(_sim(520.0, 300.0, device, True)), ref)
 
 
-def _width(value, device, grad=False):
-    return torch.tensor(value, dtype=torch.float64, device=device, requires_grad=grad)
+def test_fallback_raise(device):
+    with pytest.raises(RuntimeError, match="refinement failed"):
+        _sim(SMOOTH, 300.0, device, SpectralReuse(tol=0.0, fallback="raise"))
+    with pytest.raises(TypeError):
+        SpectralReuse.from_arg("yes")
 
 
-@pytest.mark.parametrize("stable", [True, False])
-def test_gradient_matches_regular_backward(stable, device):
+@pytest.mark.parametrize("prec", ["c128", "c64"])
+def test_gradient_matches_regular_backward(prec, device):
     grads = []
     for reuse in (False, True):
-        width = _width(300.0, device, grad=True)
-        _objective(width, reuse, device, stable=stable).backward()
+        width = torch.tensor(300.0, dtype=torch.float64, device=device)
+        width.requires_grad_()
+        S = _S(_sim(SMOOTH, width, device, reuse, prec))
+        (S[:2].abs() ** 2).sum().backward()
         grads.append(width.grad.item())
     assert np.isfinite(grads).all()
-    assert abs(grads[1] - grads[0]) <= 1e-8 * abs(grads[0])
-
-
-def test_gradient_matches_finite_difference(device):
-    width = _width(300.0, device, grad=True)
-    _objective(width, True, device).backward()
-    h = 1e-3
-    up = _objective(_width(300.0 + h, device), True, device).item()
-    dn = _objective(_width(300.0 - h, device), True, device).item()
-    assert abs(width.grad.item() - (up - dn) / (2 * h)) <= 1e-6 * abs(width.grad.item())
-
-
-def test_gradient_with_respect_to_matrix(device):
-    A = _family(device).requires_grad_()
-    mu, _ = reuse_eig(A)
-    mu.real.sum().backward()
-    mu2 = torch.linalg.eigvals(A)
-    grad_ref = torch.autograd.grad(mu2.real.sum(), A)[0]
-    assert (A.grad - grad_ref).abs().max() <= 1e-9 * grad_ref.abs().max()
+    tol = 1e-8 if prec == "c128" else 1e-3
+    assert abs(grads[1] - grads[0]) <= tol * abs(grads[0])

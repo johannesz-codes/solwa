@@ -3,7 +3,7 @@ import warnings
 
 import torch
 from math import pi
-from .eig_reuse import reuse_eig
+from .eig_reuse import SpectralReuse, reuse_eig
 from .torch_eig import Eig
 
 
@@ -78,7 +78,7 @@ class rcwa:
         max_Pinv_instability=0.005,
         factorization="li",
         auto_precision=False,
-        eig_reuse=False,
+        spectral_reuse=False,
     ):
         """
         Initialize Rigorous Coupled Wave Analysis (RCWA) simulation.
@@ -152,13 +152,9 @@ class rcwa:
             always at complex128 level: the matrix inversions and their
             backward pass still run in complex64, so very small gradients can
             remain inaccurate. Default is False.
-        eig_reuse : bool, optional
-            For a 1-D ``freq``, compute the eigendecomposition of each patterned
-            layer only for the first wavelength and refine it along the batch with
-            matrix products, which suits GPUs better. Wavelengths should be ordered
-            so that neighbours are close; a wavelength that cannot be refined falls
-            back to a full eigendecomposition. Needs a complex128 eigendecomposition
-            (``dtype=torch.complex128`` or ``auto_precision=True``). Default is False.
+        spectral_reuse : bool or SpectralReuse, optional
+            Default of ``add_layer(spectral_reuse=...)`` for all layers.
+            Default is False.
         """
 
         # Hardware
@@ -174,9 +170,8 @@ class rcwa:
             self._dtype = dtype
             self._eig_dtype = None
         self._device = device
-        if eig_reuse and (self._eig_dtype or self._dtype) != torch.complex128:
-            raise ValueError("eig_reuse needs a complex128 eigendecomposition.")
-        self.eig_reuse = bool(eig_reuse)
+        self.spectral_reuse = SpectralReuse.from_arg(spectral_reuse)
+        self._layer_reuse = None
 
         # Device offloading
         if offload_device is None:
@@ -250,6 +245,7 @@ class rcwa:
         # Internal layers
         self.layer_N = 0  # total number of layers
         self.thickness = []
+        self.spectral_reuse_eigs = []
         self.eps_conv, self.mu_conv = [], []
 
         # Internal layer eigenmodes
@@ -331,7 +327,7 @@ class rcwa:
         self._kvectors()
 
     @_precision_io
-    def add_layer(self, thickness, eps=1.0, mu=1.0):
+    def add_layer(self, thickness, eps=1.0, mu=1.0, spectral_reuse=None):
         """
         Add an internal layer to the simulation.
 
@@ -345,8 +341,23 @@ class rcwa:
         mu : float or torch.Tensor, optional
             Relative permeability of the layer. Can be a scalar for homogeneous
             material or a tensor for inhomogeneous material. Default is 1.0.
+        spectral_reuse : bool or SpectralReuse, optional
+            Experimental. For a 1-D ``freq``, compute the eigendecomposition of
+            this (patterned) layer in full only for the first wavelength and
+            refine it along the batch with matrix products, which suits GPUs.
+            Wavelengths should be ordered so that neighbours are close; one that
+            cannot be refined falls back to a full eigendecomposition. ``True``
+            uses the defaults of ``solwa.SpectralReuse``, an instance tunes them.
+            Default None: the ``spectral_reuse`` given to ``rcwa``. The number of
+            full eigendecompositions per layer is recorded in
+            ``self.spectral_reuse_eigs`` (None where reuse was not used).
         """
 
+        self._layer_reuse = (
+            self.spectral_reuse
+            if spectral_reuse is None
+            else SpectralReuse.from_arg(spectral_reuse)
+        )
         eps = torch.as_tensor(eps, dtype=self._dtype, device=self._device)
         mu = torch.as_tensor(mu, dtype=self._dtype, device=self._device)
         is_eps_homogenous = eps.dim() <= 1
@@ -369,12 +380,14 @@ class rcwa:
         self.thickness.append(thickness)
 
         self._layer_is_homogeneous = is_eps_homogenous and is_mu_homogenous
+        self._n_eig = None
         if self._layer_is_homogeneous:
             self._eigen_decomposition_homogenous(eps, mu)
         elif not is_eps_homogenous and self.factorization == "li":
             self._eigen_decomposition(*self._material_conv_li(eps))
         else:
             self._eigen_decomposition()
+        self.spectral_reuse_eigs.append(self._n_eig)
 
         self._solve_layer_smatrix()
 
@@ -2287,8 +2300,13 @@ class rcwa:
             PQ = torch.matmul(
                 self.P[-1].to(self._eig_dtype), self.Q[-1].to(self._eig_dtype)
             )
-        if self.eig_reuse and PQ.dim() == 3:
-            kz_norm, E_eigvec = reuse_eig(PQ, Eig.broadening_parameter or 1e-10)
+        if self._layer_reuse is not None and PQ.dim() == 3:
+            kz_norm, E_eigvec, self._n_eig = reuse_eig(
+                PQ,
+                self._layer_reuse,
+                Eig.broadening_parameter or 1e-10,
+                rounded=self._eig_dtype is not None,
+            )
         elif self.stable_eig_grad is True:
             kz_norm, E_eigvec = Eig.apply(PQ, self._offload_device)
         else:
