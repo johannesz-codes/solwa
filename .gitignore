@@ -134,3 +134,7 @@ dmypy.json
 # MATLAB / generated data
 *.mat
 
+
+# Benchmark results and private benchmark structures (benchmarks/README.md)
+bench-results/
+benchmarks/structures/private/
